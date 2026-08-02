@@ -17,9 +17,9 @@ name = "Xing Wu"
 email = "xingwu.cs@gmail.com"
 
 [project.urls]
-"Homepage" = "https://github.com/xing5/mcp-google-sheets"
-"Bug Tracker" = "https://github.com/xing5/mcp-google-sheets/issues"
-"Repository" = "https://github.com/xing5/mcp-google-sheets.git"
+"Homepage" = "https://github.com/nkarand/mcp-google-sheets"
+"Bug Tracker" = "https://github.com/nkarand/mcp-google-sheets/issues"
+"Repository" = "https://github.com/nkarand/mcp-google-sheets.git"
 
 [build-system]
 requires = ["hatchling", "uv-dynamic-versioning"]

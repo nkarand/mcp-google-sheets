@@ -7,10 +7,8 @@
     <i>Your AI Assistant's Gateway to Google Sheets! </i>📊
   </p>
 
-[![PyPI - Version](https://img.shields.io/pypi/v/mcp-google-sheets)](https://pypi.org/project/mcp-google-sheets/)
-[![PyPI Downloads](https://static.pepy.tech/badge/mcp-google-sheets)](https://pepy.tech/projects/mcp-google-sheets)
-![GitHub License](https://img.shields.io/github/license/xing5/mcp-google-sheets)
-![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/xing5/mcp-google-sheets/release.yml)
+![GitHub License](https://img.shields.io/github/license/nkarand/mcp-google-sheets)
+![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/nkarand/mcp-google-sheets/tests.yml)
 </div>
 
 ---
@@ -23,9 +21,13 @@
 
 ## 🚀 Quick Start (Using `uvx`)
 
-Essentially the server runs in one line: `uvx mcp-google-sheets@latest`. 
+This fork runs directly from GitHub:
 
-This command will automatically download the latest code and run it. **We recommend always using `@latest`** to ensure you have the newest version with the latest features and bug fixes.
+```bash
+uvx --from "git+https://github.com/nkarand/mcp-google-sheets.git@main" mcp-google-sheets
+```
+
+The fork includes the MCP Python SDK 2 migration plus native named-range and table tools. For reproducible installations, replace `main` with an immutable release tag or commit SHA after the migration is released. The similarly named PyPI package follows the upstream project and may not contain these fork-specific changes.
 
 _Refer to the [ID Reference Guide](#-id-reference-guide) for more information about the IDs used below._
 
@@ -66,13 +68,12 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
     *   ➡️ See [**Detailed Authentication & Environment Variables**](#-authentication--environment-variables-detailed) for other options (OAuth, `CREDENTIALS_CONFIG`).
 
 4.  **🏃 Run the Server!**
-    *   `uvx` will automatically download and run the latest version of `mcp-google-sheets`:
+    *   `uvx` will install this fork from GitHub and run its console command:
         ```bash
-        uvx mcp-google-sheets@latest
+        uvx --from "git+https://github.com/nkarand/mcp-google-sheets.git@main" mcp-google-sheets
         ```
     *   The server will start and print logs indicating it's ready.
-    *   
-    *   > **💡 Pro Tip:** Always use `@latest` to ensure you get the newest version with bug fixes and features. Without `@latest`, `uvx` may use a cached older version.
+    *   For a stable deployment, pin the Git URL to a release tag or commit SHA instead of `main`.
 
 5.  **🔌 Connect your MCP Client**
     *   Configure your client (e.g., Claude Desktop) to connect to the running server.
@@ -80,7 +81,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
     *   ➡️ See [**Usage with Claude Desktop**](#-usage-with-claude-desktop) for examples.
 
 6.  **⚡ Optional: Enable Tool Filtering (Reduce Context Usage)**
-    *   By default, all 32 tools are enabled (~13K tokens). To reduce context usage, enable only the tools you need.
+    *   By default, all 33 tools are enabled (~13K tokens). To reduce context usage, enable only the tools you need.
     *   ➡️ See [**Tool Filtering**](#-tool-filtering-reduce-context-usage) for details.
 
 You're ready! Start issuing commands via your MCP client.
@@ -92,7 +93,8 @@ You're ready! Start issuing commands via your MCP client.
 *   **Seamless Integration:** Connects directly to Google Drive & Google Sheets APIs.
 *   **Comprehensive Tools:** Offers a wide range of operations (CRUD, listing, batching, sharing, formatting, etc.).
 *   **Flexible Authentication:** Supports **Service Accounts (recommended)**, OAuth 2.0, and direct credential injection via environment variables.
-*   **Easy Deployment:** Run instantly with `uvx` (zero-install feel) or clone for development using `uv`.
+*   **MCP SDK 2:** Uses the current stable MCP Python SDK with MCP 2-compatible server, context, and transport APIs.
+*   **Easy Deployment:** Run the fork directly from GitHub with `uvx`, or clone it for development using `uv`.
 *   **AI-Ready:** Designed for use with MCP-compatible clients, enabling natural language spreadsheet interaction.
 *   **Tool Filtering:** Reduce context window usage by enabling only the tools you need with `--include-tools` or `ENABLED_TOOLS` environment variable.
 
@@ -100,7 +102,7 @@ You're ready! Start issuing commands via your MCP client.
 
 ## 🎯 Tool Filtering (Reduce Context Usage)
 
-**Problem:** By default, this MCP server exposes all 32 tools, consuming a large number of tokens before any conversation begins. If you only need a few tools, this wastes valuable context window space.
+**Problem:** By default, this MCP server exposes all 33 tools, consuming a large number of tokens before any conversation begins. If you only need a few tools, this wastes valuable context window space.
 
 **Solution:** Use tool filtering to enable only the tools you actually use.
 
@@ -115,7 +117,9 @@ You can filter tools using either:
        "google-sheets": {
          "command": "uvx",
          "args": [
-           "mcp-google-sheets@latest",
+           "--from",
+           "git+https://github.com/nkarand/mcp-google-sheets.git@main",
+           "mcp-google-sheets",
            "--include-tools",
            "get_sheet_data,update_cells,list_spreadsheets,list_sheets"
          ],
@@ -133,7 +137,11 @@ You can filter tools using either:
      "mcpServers": {
        "google-sheets": {
          "command": "uvx",
-         "args": ["mcp-google-sheets@latest"],
+         "args": [
+           "--from",
+           "git+https://github.com/nkarand/mcp-google-sheets.git@main",
+           "mcp-google-sheets"
+         ],
          "env": {
            "SERVICE_ACCOUNT_PATH": "/path/to/credentials.json",
            "ENABLED_TOOLS": "get_sheet_data,update_cells,list_spreadsheets,list_sheets"
@@ -154,6 +162,7 @@ When filtering, use these exact tool names (comma-separated, no spaces):
 - `list_sheets` - Navigate tabs
 
 **All Available Tools:**
+- `add_chart`
 - `add_columns`
 - `add_rows`
 - `append_table_rows`
@@ -485,15 +494,15 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
 As shown in the [Ultra Quick Start](#-ultra-quick-start-using-uvx), this is the easiest way. Set environment variables, then run:
 
 ```bash
-uvx mcp-google-sheets@latest
+uvx --from "git+https://github.com/nkarand/mcp-google-sheets.git@main" mcp-google-sheets
 ```
-`uvx` handles fetching and running the package temporarily.
+`uvx` handles fetching and running the package temporarily. Replace `main` with a release tag or commit SHA for a reproducible installation.
 
 ### Method 2: For Development (Cloning the Repo)
 
 If you want to modify the code:
 
-1.  **Clone:** `git clone https://github.com/yourusername/mcp-google-sheets.git && cd mcp-google-sheets` (Use actual URL)
+1.  **Clone:** `git clone https://github.com/nkarand/mcp-google-sheets.git && cd mcp-google-sheets`
 2.  **Set Environment Variables:** As described above.
 3.  **Run using `uv`:** (Uses the local code)
     ```bash
@@ -542,7 +551,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
   "mcpServers": {
     "google-sheets": {
       "command": "uvx",
-      "args": ["mcp-google-sheets@latest"],
+      "args": ["--from", "git+https://github.com/nkarand/mcp-google-sheets.git@main", "mcp-google-sheets"],
       "env": {
         "SERVICE_ACCOUNT_PATH": "/full/path/to/your/service-account-key.json",
         "DRIVE_FOLDER_ID": "your_shared_folder_id_here"
@@ -558,7 +567,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
   "mcpServers": {
     "google-sheets": {
       "command": "/Users/yourusername/.local/bin/uvx",
-      "args": ["mcp-google-sheets@latest"],
+      "args": ["--from", "git+https://github.com/nkarand/mcp-google-sheets.git@main", "mcp-google-sheets"],
       "env": {
         "SERVICE_ACCOUNT_PATH": "/full/path/to/your/service-account-key.json",
         "DRIVE_FOLDER_ID": "your_shared_folder_id_here"
@@ -578,7 +587,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
   "mcpServers": {
     "google-sheets": {
       "command": "uvx",
-      "args": ["mcp-google-sheets@latest"],
+      "args": ["--from", "git+https://github.com/nkarand/mcp-google-sheets.git@main", "mcp-google-sheets"],
       "env": {
         "CREDENTIALS_PATH": "/full/path/to/your/credentials.json",
         "TOKEN_PATH": "/full/path/to/your/token.json"
@@ -600,7 +609,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
   "mcpServers": {
     "google-sheets": {
       "command": "uvx",
-      "args": ["mcp-google-sheets@latest"],
+      "args": ["--from", "git+https://github.com/nkarand/mcp-google-sheets.git@main", "mcp-google-sheets"],
       "env": {
         "CREDENTIALS_CONFIG": "ewogICJ0eXBlIjogInNlcnZpY2VfYWNjb3VudCIsCiAgInByb2plY3RfaWQiOiAi...",
         "DRIVE_FOLDER_ID": "your_shared_folder_id_here"
@@ -623,7 +632,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
   "mcpServers": {
     "google-sheets": {
       "command": "uvx",
-      "args": ["mcp-google-sheets@latest"],
+      "args": ["--from", "git+https://github.com/nkarand/mcp-google-sheets.git@main", "mcp-google-sheets"],
       "env": {
         "GOOGLE_APPLICATION_CREDENTIALS": "/path/to/service-account.json"
       }
@@ -638,7 +647,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
   "mcpServers": {
     "google-sheets": {
       "command": "uvx",
-      "args": ["mcp-google-sheets@latest"],
+      "args": ["--from", "git+https://github.com/nkarand/mcp-google-sheets.git@main", "mcp-google-sheets"],
       "env": {}
     }
   }
@@ -678,7 +687,30 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
 
 ---
 
-## 💬 Example Prompts for Claude
+## 🔌 Usage with Codex
+
+Codex can launch the fork as a local STDIO MCP server from `~/.codex/config.toml` or a trusted project's `.codex/config.toml`:
+
+```toml
+[mcp_servers.google_sheets]
+command = "uvx"
+args = [
+  "--from",
+  "git+https://github.com/nkarand/mcp-google-sheets.git@main",
+  "mcp-google-sheets",
+]
+startup_timeout_sec = 30
+
+[mcp_servers.google_sheets.env]
+SERVICE_ACCOUNT_PATH = "/full/path/to/your/service-account-key.json"
+DRIVE_FOLDER_ID = "your_shared_folder_id_here"
+```
+
+Replace `main` with a release tag or commit SHA for a reproducible installation. After changing MCP configuration, restart Codex and use `/mcp` to confirm that the server initialized and exposed its tools.
+
+---
+
+## 💬 Example Prompts
 
 Once connected, try prompts like:
 
@@ -693,6 +725,8 @@ Once connected, try prompts like:
 *   "Create a column chart in my 'Sales Report' spreadsheet showing monthly revenue from data in range A1:B13."
 *   "Add a pie chart to the 'Market Analysis' sheet with data from A1:B5 titled 'Market Share by Product'."
 *   "In spreadsheet `abc123`, create a line chart on Sheet1 from range A1:C10 with title 'Growth Trends' and labels 'Month' and 'Revenue'."
+*   "List the named ranges in spreadsheet `abc123`, then read the formulas from `QuarterlyTotals`."
+*   "Append a row to the native table named `ProjectStatus` in spreadsheet `abc123`."
 
 ---
 
@@ -730,6 +764,6 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## 🙏 Credits
 
-*   Built with [FastMCP](https://github.com/cognitiveapis/fastmcp).
+*   Built with the [official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk).
 *   Inspired by [kazz187/mcp-google-spreadsheet](https://github.com/kazz187/mcp-google-spreadsheet).
 *   Uses Google API Python Client libraries.
