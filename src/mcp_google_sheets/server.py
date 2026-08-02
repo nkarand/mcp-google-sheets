@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """
 Google Spreadsheet MCP Server
-A Model Context Protocol (MCP) server built with FastMCP for interacting with Google Sheets.
+A Model Context Protocol (MCP) server for interacting with Google Sheets.
 """
 
 import base64
@@ -15,15 +15,18 @@ from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
 # MCP imports
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.mcpserver import MCPServer, Context
 from mcp.types import ToolAnnotations
 
 # Google API imports
+import httplib2
+from google_auth_httplib2 import AuthorizedHttp
 from google.oauth2.credentials import Credentials
 from google.oauth2 import service_account
 from google.auth.transport.requests import Request
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
+from googleapiclient.http import HttpRequest
 import google.auth
 
 logger = logging.getLogger(__name__)
@@ -81,8 +84,24 @@ class SpreadsheetContext:
     folder_id: Optional[str] = None
 
 
+def _build_google_service(api_name: str, api_version: str, credentials: Any) -> Any:
+    """Build a Google API service with a fresh HTTP transport per request."""
+    def build_request(unused_http, *args, **kwargs):
+        request_http = AuthorizedHttp(credentials, http=httplib2.Http())
+        return HttpRequest(request_http, *args, **kwargs)
+
+    discovery_http = AuthorizedHttp(credentials, http=httplib2.Http())
+    return build(
+        api_name,
+        api_version,
+        requestBuilder=build_request,
+        http=discovery_http,
+        cache_discovery=False,
+    )
+
+
 @asynccontextmanager
-async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetContext]:
+async def spreadsheet_lifespan(server: MCPServer) -> AsyncIterator[SpreadsheetContext]:
     """Manage Google Spreadsheet API connection lifecycle"""
     # Authenticate and build the service
     creds = None
@@ -155,8 +174,10 @@ async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetCont
             raise Exception("All authentication methods failed. Please configure credentials.")
     
     # Build the services
-    sheets_service = build('sheets', 'v4', credentials=creds, cache_discovery=False)
-    drive_service = build('drive', 'v3', credentials=creds, cache_discovery=False)
+    # MCP SDK 2 runs synchronous handlers in worker threads. Each generated
+    # Google request therefore receives its own non-shared httplib2 transport.
+    sheets_service = _build_google_service('sheets', 'v4', creds)
+    drive_service = _build_google_service('drive', 'v3', creds)
     
     try:
         # Provide the service in the context
@@ -179,12 +200,12 @@ try:
 except ValueError:
     _resolved_port = 8000
 
-# Initialize the MCP server with explicit host/port to ensure binding as configured
-mcp = FastMCP("Google Spreadsheet",
-              dependencies=["google-auth", "google-auth-oauthlib", "google-api-python-client"],
-              lifespan=spreadsheet_lifespan,
-              host=_resolved_host,
-              port=_resolved_port)
+# Transport-specific settings are passed to run() in MCP SDK 2.
+mcp = MCPServer(
+    "Google Spreadsheet",
+    dependencies=["google-auth", "google-auth-oauthlib", "google-api-python-client"],
+    lifespan=spreadsheet_lifespan,
+)
 
 
 def tool(annotations: Optional[ToolAnnotations] = None):
@@ -221,7 +242,7 @@ def tool(annotations: Optional[ToolAnnotations] = None):
 @tool(
     annotations=ToolAnnotations(
         title="Get Sheet Data",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_sheet_data(spreadsheet_id: str,
@@ -280,7 +301,7 @@ def get_sheet_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Sheet Formulas",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_sheet_formulas(spreadsheet_id: str,
@@ -320,7 +341,7 @@ def get_sheet_formulas(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Update Cells",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def update_cells(spreadsheet_id: str,
@@ -364,7 +385,7 @@ def update_cells(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Batch Update Cells",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def batch_update_cells(spreadsheet_id: str,
@@ -411,7 +432,7 @@ def batch_update_cells(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Add Rows",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def add_rows(spreadsheet_id: str,
@@ -474,7 +495,7 @@ def add_rows(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Add Columns",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def add_columns(spreadsheet_id: str,
@@ -537,7 +558,7 @@ def add_columns(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="List Sheets",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_sheets(spreadsheet_id: str, ctx: Context = None) -> List[str]:
@@ -595,7 +616,7 @@ def _grid_range_to_a1(grid_range: Dict[str, Any], sheet_title: str) -> str:
 @tool(
     annotations=ToolAnnotations(
         title="List Named Ranges",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_named_ranges(spreadsheet_id: str,
@@ -645,7 +666,7 @@ def list_named_ranges(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Named Range Data",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_named_range_data(spreadsheet_id: str,
@@ -682,7 +703,7 @@ def get_named_range_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Named Range Formulas",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_named_range_formulas(spreadsheet_id: str,
@@ -720,7 +741,7 @@ def get_named_range_formulas(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Update Named Range Data",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def update_named_range_data(spreadsheet_id: str,
@@ -755,7 +776,7 @@ def update_named_range_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Create Named Range",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def create_named_range(spreadsheet_id: str,
@@ -820,7 +841,7 @@ def create_named_range(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Delete Named Range",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def delete_named_range(spreadsheet_id: str,
@@ -891,7 +912,7 @@ def _find_table(sheets_service, spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="List Tables",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_tables(spreadsheet_id: str,
@@ -938,7 +959,7 @@ def list_tables(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Table Data",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_table_data(spreadsheet_id: str,
@@ -989,7 +1010,7 @@ def get_table_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Table Formulas",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_table_formulas(spreadsheet_id: str,
@@ -1042,7 +1063,7 @@ def get_table_formulas(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Update Table Data",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def update_table_data(spreadsheet_id: str,
@@ -1092,7 +1113,7 @@ def update_table_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Append Table Rows",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def append_table_rows(spreadsheet_id: str,
@@ -1143,7 +1164,7 @@ def append_table_rows(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Create Table",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def create_table(spreadsheet_id: str,
@@ -1211,7 +1232,7 @@ def create_table(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Delete Table",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def delete_table(spreadsheet_id: str,
@@ -1249,7 +1270,7 @@ def delete_table(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Copy Sheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def copy_sheet(src_spreadsheet: str,
@@ -1328,7 +1349,7 @@ def copy_sheet(src_spreadsheet: str,
 @tool(
     annotations=ToolAnnotations(
         title="Rename Sheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def rename_sheet(spreadsheet: str,
@@ -1387,7 +1408,7 @@ def rename_sheet(spreadsheet: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Multiple Sheet Data",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_multiple_sheet_data(queries: List[Dict[str, str]],
@@ -1440,7 +1461,7 @@ def get_multiple_sheet_data(queries: List[Dict[str, str]],
 @tool(
     annotations=ToolAnnotations(
         title="Get Multiple Spreadsheet Summary",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_multiple_spreadsheet_summary(spreadsheet_ids: List[str],
@@ -1532,7 +1553,7 @@ def get_multiple_spreadsheet_summary(spreadsheet_ids: List[str],
 
 
 @mcp.resource("spreadsheet://{spreadsheet_id}/info")
-def get_spreadsheet_info(spreadsheet_id: str) -> str:
+def get_spreadsheet_info(spreadsheet_id: str, ctx: Context) -> str:
     """
     Get basic information about a Google Spreadsheet.
     
@@ -1542,9 +1563,7 @@ def get_spreadsheet_info(spreadsheet_id: str) -> str:
     Returns:
         JSON string with spreadsheet information
     """
-    # Access the context through mcp.get_lifespan_context() for resources
-    context = mcp.get_lifespan_context()
-    sheets_service = context.sheets_service
+    sheets_service = ctx.request_context.lifespan_context.sheets_service
     
     # Get spreadsheet metadata
     spreadsheet = sheets_service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
@@ -1568,7 +1587,7 @@ def get_spreadsheet_info(spreadsheet_id: str) -> str:
 @tool(
     annotations=ToolAnnotations(
         title="Create Spreadsheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def create_spreadsheet(title: str, folder_id: Optional[str] = None, ctx: Context = None) -> Dict[str, Any]:
@@ -1616,7 +1635,7 @@ def create_spreadsheet(title: str, folder_id: Optional[str] = None, ctx: Context
 @tool(
     annotations=ToolAnnotations(
         title="Create Sheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def create_sheet(spreadsheet_id: str,
@@ -1667,7 +1686,7 @@ def create_sheet(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="List Spreadsheets",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_spreadsheets(folder_id: Optional[str] = None, ctx: Context = None) -> List[Dict[str, str]]:
@@ -1713,7 +1732,7 @@ def list_spreadsheets(folder_id: Optional[str] = None, ctx: Context = None) -> L
 @tool(
     annotations=ToolAnnotations(
         title="Share Spreadsheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def share_spreadsheet(spreadsheet_id: str,
@@ -1797,7 +1816,7 @@ def share_spreadsheet(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="List Folders",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_folders(parent_folder_id: Optional[str] = None, ctx: Context = None) -> List[Dict[str, str]]:
@@ -1852,7 +1871,7 @@ def list_folders(parent_folder_id: Optional[str] = None, ctx: Context = None) ->
 @tool(
     annotations=ToolAnnotations(
         title="Search Spreadsheets by Name or Content",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def search_spreadsheets(query: str,
@@ -2031,7 +2050,7 @@ def _split_chart_source_ranges(source_range: Dict[str, int]) -> tuple[Dict[str, 
 @tool(
     annotations=ToolAnnotations(
         title="Find Cells",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def find_in_spreadsheet(spreadsheet_id: str,
@@ -2114,7 +2133,7 @@ def find_in_spreadsheet(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Batch Update",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def batch_update(spreadsheet_id: str,
@@ -2199,7 +2218,7 @@ def batch_update(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Add Chart",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def add_chart(spreadsheet_id: str,
@@ -2428,4 +2447,13 @@ def main():
             transport = sys.argv[i + 1]
             break
 
-    mcp.run(transport=transport)
+    if transport == "stdio":
+        mcp.run(transport="stdio")
+    elif transport in {"sse", "streamable-http"}:
+        mcp.run(
+            transport=transport,
+            host=_resolved_host,
+            port=_resolved_port,
+        )
+    else:
+        raise ValueError(f"Unsupported transport: {transport}")

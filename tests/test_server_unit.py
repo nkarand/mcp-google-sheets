@@ -5,7 +5,9 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
+
+from mcp import Client
 
 from mcp_google_sheets import server
 
@@ -222,6 +224,157 @@ class StdioSafetyTests(unittest.TestCase):
 
         configure_logging.assert_called_once_with()
         run.assert_called_once_with(transport="stdio")
+
+    def test_main_passes_network_binding_to_http_transports(self):
+        for transport in ("sse", "streamable-http"):
+            with self.subTest(transport=transport):
+                with patch.object(server.mcp, "run") as run:
+                    with patch.object(server, "_configure_logging"):
+                        with patch.object(server.logger, "info"):
+                            with patch.object(server, "_resolved_host", "127.0.0.1"):
+                                with patch.object(server, "_resolved_port", 9000):
+                                    with patch.object(
+                                        sys,
+                                        "argv",
+                                        ["mcp-google-sheets", "--transport", transport],
+                                    ):
+                                        server.main()
+
+                run.assert_called_once_with(
+                    transport=transport,
+                    host="127.0.0.1",
+                    port=9000,
+                )
+
+    def test_main_rejects_unknown_transport(self):
+        with patch.object(server.mcp, "run") as run:
+            with patch.object(server, "_configure_logging"):
+                with patch.object(server.logger, "info"):
+                    with patch.object(
+                        sys,
+                        "argv",
+                        ["mcp-google-sheets", "--transport", "websocket"],
+                    ):
+                        with self.assertRaisesRegex(ValueError, "Unsupported transport"):
+                            server.main()
+
+        run.assert_not_called()
+
+
+class MCPRegistrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_in_memory_client_can_initialize_and_list_tools(self):
+        sheets_service = RecordingSheetsService()
+        drive_service = RecordingDriveService()
+
+        with patch.object(server, "CREDENTIALS_CONFIG", "e30="):
+            with patch.object(
+                server.service_account.Credentials,
+                "from_service_account_info",
+                return_value=object(),
+            ):
+                with patch.object(
+                    server,
+                    "_build_google_service",
+                    side_effect=[sheets_service, drive_service],
+                ):
+                    async with Client(server.mcp, mode="legacy") as client:
+                        result = await client.list_tools(cache_mode="reload")
+
+        tool_names = {registered_tool.name for registered_tool in result.tools}
+        self.assertIn("list_named_ranges", tool_names)
+        self.assertIn("list_tables", tool_names)
+
+    def test_google_services_create_a_fresh_http_transport_per_request(self):
+        credentials = object()
+        discovery_http = object()
+        request_http_one = object()
+        request_http_two = object()
+        authorized_discovery_http = object()
+        authorized_request_http_one = object()
+        authorized_request_http_two = object()
+        service = object()
+
+        with patch.object(
+            server.httplib2,
+            "Http",
+            side_effect=[discovery_http, request_http_one, request_http_two],
+        ) as http:
+            with patch.object(
+                server,
+                "AuthorizedHttp",
+                side_effect=[
+                    authorized_discovery_http,
+                    authorized_request_http_one,
+                    authorized_request_http_two,
+                ],
+            ) as authorized_http:
+                with patch.object(server, "HttpRequest") as http_request:
+                    with patch.object(server, "build", return_value=service) as build:
+                        result = server._build_google_service("sheets", "v4", credentials)
+                        request_builder = build.call_args.kwargs["requestBuilder"]
+                        request_builder(None, "first")
+                        request_builder(None, "second", retries=2)
+
+        self.assertIs(result, service)
+        build.assert_called_once_with(
+            "sheets",
+            "v4",
+            requestBuilder=request_builder,
+            http=authorized_discovery_http,
+            cache_discovery=False,
+        )
+        self.assertEqual(http.call_count, 3)
+        self.assertEqual(
+            authorized_http.call_args_list,
+            [
+                call(credentials, http=discovery_http),
+                call(credentials, http=request_http_one),
+                call(credentials, http=request_http_two),
+            ],
+        )
+        self.assertEqual(
+            http_request.call_args_list,
+            [
+                call(authorized_request_http_one, "first"),
+                call(authorized_request_http_two, "second", retries=2),
+            ],
+        )
+
+    async def test_mcp2_tool_catalog_contains_custom_tools(self):
+        tools = await server.mcp.list_tools()
+        tools_by_name = {registered_tool.name: registered_tool for registered_tool in tools}
+
+        custom_tools = {
+            "list_named_ranges",
+            "get_named_range_data",
+            "get_named_range_formulas",
+            "update_named_range_data",
+            "create_named_range",
+            "delete_named_range",
+            "list_tables",
+            "get_table_data",
+            "get_table_formulas",
+            "update_table_data",
+            "append_table_rows",
+            "create_table",
+            "delete_table",
+        }
+
+        self.assertTrue(custom_tools.issubset(tools_by_name))
+        self.assertNotIn(
+            "ctx",
+            tools_by_name["get_named_range_data"].input_schema["properties"],
+        )
+
+    async def test_mcp2_resource_template_is_registered(self):
+        templates = await server.mcp.list_resource_templates()
+
+        self.assertTrue(
+            any(
+                template.uri_template == "spreadsheet://{spreadsheet_id}/info"
+                for template in templates
+            )
+        )
 
 
 class A1HelperTests(unittest.TestCase):
@@ -761,6 +914,17 @@ class CustomRangeAndTableToolTests(unittest.TestCase):
             delete_call["body"]["requests"][0],
             {"deleteTable": {"tableId": "table-1"}},
         )
+
+    def test_spreadsheet_resource_uses_injected_context(self):
+        sheets_service = RecordingSheetsService()
+
+        result = server.get_spreadsheet_info(
+            "spreadsheet-id",
+            ctx=fake_ctx(sheets_service=sheets_service),
+        )
+
+        self.assertIn('"title": "Book"', result)
+        self.assertIn('"title": "Sheet1"', result)
 
 
 if __name__ == "__main__":
