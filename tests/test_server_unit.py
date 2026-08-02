@@ -25,6 +25,7 @@ class RecordingValuesResource:
         self.calls = []
         self.get_results = {}
         self.update_result = {"updatedCells": 4}
+        self.append_result = {"updates": {"updatedRows": 1}}
         self.batch_update_result = {"totalUpdatedCells": 4}
 
     def get(self, **kwargs):
@@ -35,6 +36,10 @@ class RecordingValuesResource:
     def update(self, **kwargs):
         self.calls.append(("values.update", kwargs))
         return FakeRequest(self.update_result)
+
+    def append(self, **kwargs):
+        self.calls.append(("values.append", kwargs))
+        return FakeRequest(self.append_result)
 
     def batchUpdate(self, **kwargs):
         self.calls.append(("values.batchUpdate", kwargs))
@@ -58,8 +63,40 @@ class RecordingSpreadsheetsResource:
         self.sheets_resource = RecordingSheetsSubresource()
         self.metadata = {
             "properties": {"title": "Book"},
+            "namedRanges": [
+                {
+                    "namedRangeId": "named-range-1",
+                    "name": "NamedScores",
+                    "range": {
+                        "sheetId": 123,
+                        "startRowIndex": 0,
+                        "endRowIndex": 3,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": 2,
+                    },
+                }
+            ],
             "sheets": [
-                {"properties": {"title": "Sheet1", "sheetId": 123}},
+                {
+                    "properties": {"title": "Sheet1", "sheetId": 123},
+                    "tables": [
+                        {
+                            "tableId": "table-1",
+                            "name": "ScoresTable",
+                            "range": {
+                                "sheetId": 123,
+                                "startRowIndex": 0,
+                                "endRowIndex": 3,
+                                "startColumnIndex": 0,
+                                "endColumnIndex": 2,
+                            },
+                            "columns": [
+                                {"name": "Name", "columnType": "TEXT"},
+                                {"name": "Score", "columnType": "NUMBER"},
+                            ],
+                        }
+                    ],
+                },
                 {"properties": {"title": "Data", "sheetId": 456}},
             ],
         }
@@ -516,6 +553,213 @@ class ToolRequestConstructionTests(unittest.TestCase):
                 "widthPixels": 300,
                 "heightPixels": 200,
             },
+        )
+
+
+class CustomRangeAndTableToolTests(unittest.TestCase):
+    def test_list_named_ranges_includes_sheet_and_a1_context(self):
+        sheets_service = RecordingSheetsService()
+
+        result = server.list_named_ranges(
+            "spreadsheet-id",
+            ctx=fake_ctx(sheets_service=sheets_service),
+        )
+
+        self.assertEqual(
+            result,
+            [
+                {
+                    "namedRangeId": "named-range-1",
+                    "name": "NamedScores",
+                    "sheetId": 123,
+                    "sheetTitle": "Sheet1",
+                    "a1Range": "Sheet1!A1:B3",
+                    "startRowIndex": 0,
+                    "endRowIndex": 3,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": 2,
+                }
+            ],
+        )
+
+    def test_named_range_read_formula_and_update_requests(self):
+        sheets_service = RecordingSheetsService()
+        values = sheets_service.spreadsheets_resource.values_resource
+        values.get_results["NamedScores"] = {
+            "range": "NamedScores",
+            "values": [["Name", "Score"], ["Ada", 42]],
+        }
+        ctx = fake_ctx(sheets_service=sheets_service)
+
+        data = server.get_named_range_data("spreadsheet-id", "NamedScores", ctx=ctx)
+        formulas = server.get_named_range_formulas("spreadsheet-id", "NamedScores", ctx=ctx)
+        updated = server.update_named_range_data(
+            "spreadsheet-id",
+            "NamedScores",
+            [["Grace", 37]],
+            ctx=ctx,
+        )
+
+        self.assertEqual(data["values"][1], ["Ada", 42])
+        self.assertEqual(formulas["range"], "NamedScores")
+        self.assertEqual(values.calls[0], (
+            "values.get",
+            {"spreadsheetId": "spreadsheet-id", "range": "NamedScores"},
+        ))
+        self.assertEqual(values.calls[1], (
+            "values.get",
+            {
+                "spreadsheetId": "spreadsheet-id",
+                "range": "NamedScores",
+                "valueRenderOption": "FORMULA",
+            },
+        ))
+        self.assertEqual(updated, {"updatedCells": 4})
+        self.assertEqual(values.calls[2], (
+            "values.update",
+            {
+                "spreadsheetId": "spreadsheet-id",
+                "range": "NamedScores",
+                "valueInputOption": "USER_ENTERED",
+                "body": {"values": [["Grace", 37]]},
+            },
+        ))
+
+    def test_create_and_delete_named_range_requests(self):
+        sheets_service = RecordingSheetsService()
+        ctx = fake_ctx(sheets_service=sheets_service)
+
+        server.create_named_range(
+            "spreadsheet-id",
+            "NewRange",
+            "Sheet1",
+            1,
+            4,
+            2,
+            5,
+            ctx=ctx,
+        )
+        _, create_call = sheets_service.spreadsheets_resource.calls[-1]
+        server.delete_named_range("spreadsheet-id", "named-range-1", ctx=ctx)
+        _, delete_call = sheets_service.spreadsheets_resource.calls[-1]
+
+        self.assertEqual(
+            create_call["body"]["requests"][0]["addNamedRange"]["namedRange"],
+            {
+                "name": "NewRange",
+                "range": {
+                    "sheetId": 123,
+                    "startRowIndex": 1,
+                    "endRowIndex": 4,
+                    "startColumnIndex": 2,
+                    "endColumnIndex": 5,
+                },
+            },
+        )
+        self.assertEqual(
+            delete_call["body"]["requests"][0],
+            {"deleteNamedRange": {"namedRangeId": "named-range-1"}},
+        )
+
+    def test_list_and_read_table_data_and_formulas(self):
+        sheets_service = RecordingSheetsService()
+        values = sheets_service.spreadsheets_resource.values_resource
+        values.get_results["Sheet1!A1:B3"] = {
+            "values": [["Name", "Score"], ["Ada", 42]],
+        }
+        ctx = fake_ctx(sheets_service=sheets_service)
+
+        tables = server.list_tables("spreadsheet-id", ctx=ctx)
+        data = server.get_table_data("spreadsheet-id", table_name="ScoresTable", ctx=ctx)
+        formulas = server.get_table_formulas("spreadsheet-id", table_id="table-1", ctx=ctx)
+
+        self.assertEqual(tables[0]["a1Range"], "Sheet1!A1:B3")
+        self.assertEqual(tables[0]["columns"][1], {"name": "Score", "type": "NUMBER"})
+        self.assertEqual(data["values"][1], ["Ada", 42])
+        self.assertEqual(formulas["tableId"], "table-1")
+        self.assertEqual(values.calls[-1], (
+            "values.get",
+            {
+                "spreadsheetId": "spreadsheet-id",
+                "range": "Sheet1!A1:B3",
+                "valueRenderOption": "FORMULA",
+            },
+        ))
+
+    def test_update_and_append_table_requests(self):
+        sheets_service = RecordingSheetsService()
+        values = sheets_service.spreadsheets_resource.values_resource
+        ctx = fake_ctx(sheets_service=sheets_service)
+
+        updated = server.update_table_data(
+            "spreadsheet-id",
+            [["Name", "Score"], ["Grace", 37]],
+            table_name="ScoresTable",
+            ctx=ctx,
+        )
+        appended = server.append_table_rows(
+            "spreadsheet-id",
+            [["Katherine", 41]],
+            table_id="table-1",
+            ctx=ctx,
+        )
+
+        self.assertEqual(updated, {"updatedCells": 4})
+        self.assertEqual(appended, {"updates": {"updatedRows": 1}})
+        self.assertEqual(values.calls[-2], (
+            "values.update",
+            {
+                "spreadsheetId": "spreadsheet-id",
+                "range": "Sheet1!A1:B3",
+                "valueInputOption": "USER_ENTERED",
+                "body": {"values": [["Name", "Score"], ["Grace", 37]]},
+            },
+        ))
+        self.assertEqual(values.calls[-1], (
+            "values.append",
+            {
+                "spreadsheetId": "spreadsheet-id",
+                "range": "Sheet1!A1:B3",
+                "valueInputOption": "USER_ENTERED",
+                "insertDataOption": "INSERT_ROWS",
+                "body": {"values": [["Katherine", 41]]},
+            },
+        ))
+
+    def test_create_and_delete_table_requests(self):
+        sheets_service = RecordingSheetsService()
+        ctx = fake_ctx(sheets_service=sheets_service)
+
+        server.create_table(
+            "spreadsheet-id",
+            "Sheet1",
+            0,
+            3,
+            0,
+            2,
+            name="NewTable",
+            ctx=ctx,
+        )
+        _, create_call = sheets_service.spreadsheets_resource.calls[-1]
+        server.delete_table("spreadsheet-id", "table-1", ctx=ctx)
+        _, delete_call = sheets_service.spreadsheets_resource.calls[-1]
+
+        self.assertEqual(
+            create_call["body"]["requests"][0]["addTable"],
+            {
+                "range": {
+                    "sheetId": 123,
+                    "startRowIndex": 0,
+                    "endRowIndex": 3,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": 2,
+                },
+                "name": "NewTable",
+            },
+        )
+        self.assertEqual(
+            delete_call["body"]["requests"][0],
+            {"deleteTable": {"tableId": "table-1"}},
         )
 
 

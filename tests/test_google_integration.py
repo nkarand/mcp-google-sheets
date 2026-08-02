@@ -20,20 +20,33 @@ TOOLS_WITH_INTEGRATION_COVERAGE = {
     "batch_update",
     "batch_update_cells",
     "copy_sheet",
+    "create_named_range",
     "create_sheet",
     "create_spreadsheet",
+    "create_table",
+    "delete_named_range",
+    "delete_table",
     "find_in_spreadsheet",
     "get_multiple_sheet_data",
     "get_multiple_spreadsheet_summary",
+    "get_named_range_data",
+    "get_named_range_formulas",
     "get_sheet_data",
     "get_sheet_formulas",
+    "get_table_data",
+    "get_table_formulas",
     "list_folders",
+    "list_named_ranges",
     "list_sheets",
     "list_spreadsheets",
+    "list_tables",
     "rename_sheet",
     "search_spreadsheets",
     "share_spreadsheet",
+    "append_table_rows",
     "update_cells",
+    "update_named_range_data",
+    "update_table_data",
 }
 
 
@@ -152,6 +165,92 @@ class GoogleSheetsIntegrationTests(unittest.TestCase):
 
         formulas = server.get_sheet_formulas(primary_id, "Sheet1", "D2:D3", ctx=self.ctx)
         self.assertEqual(formulas, [["=B2*2"], ["=B3*2"]])
+
+        custom_sheet = server.create_sheet(primary_id, "CustomTools", ctx=self.ctx)
+        self.assertEqual(custom_sheet["title"], "CustomTools")
+        custom_values = server.update_cells(
+            primary_id,
+            "CustomTools",
+            "A1:F3",
+            [
+                ["name", "score", "team", "named_name", "named_score", "named_formula"],
+                ["Ada", 42, "alpha", "Ada", 42, "=E2*2"],
+                ["Grace", 37, "beta", "Grace", 37, "=E3*2"],
+            ],
+            ctx=self.ctx,
+        )
+        self.assertGreaterEqual(custom_values.get("updatedCells", 0), 18)
+
+        named_range_name = f"IntegrationRange{suffix}"
+        created_named_range = server.create_named_range(
+            primary_id,
+            named_range_name,
+            "CustomTools",
+            0,
+            3,
+            3,
+            6,
+            ctx=self.ctx,
+        )
+        named_range_id = created_named_range["replies"][0]["addNamedRange"]["namedRange"]["namedRangeId"]
+        named_ranges = server.list_named_ranges(primary_id, ctx=self.ctx)
+        self.assertTrue(any(item["namedRangeId"] == named_range_id for item in named_ranges))
+
+        named_data = server.get_named_range_data(primary_id, named_range_name, ctx=self.ctx)
+        self.assertEqual(named_data["values"][1][0], "Ada")
+        named_formulas = server.get_named_range_formulas(primary_id, named_range_name, ctx=self.ctx)
+        self.assertEqual(named_formulas["values"][1][2], "=E2*2")
+        updated_named_range = server.update_named_range_data(
+            primary_id,
+            named_range_name,
+            [
+                ["named_name", "named_score", "named_formula"],
+                ["Ada", 43, "=E2*2"],
+                ["Grace", 38, "=E3*2"],
+            ],
+            ctx=self.ctx,
+        )
+        self.assertGreaterEqual(updated_named_range.get("updatedCells", 0), 9)
+
+        table_name = f"IntegrationTable{suffix}"
+        created_table = server.create_table(
+            primary_id,
+            "CustomTools",
+            0,
+            3,
+            0,
+            3,
+            name=table_name,
+            ctx=self.ctx,
+        )
+        table_id = created_table["replies"][0]["addTable"]["table"]["tableId"]
+        tables = server.list_tables(primary_id, ctx=self.ctx)
+        self.assertTrue(any(item["tableId"] == table_id for item in tables))
+
+        table_data = server.get_table_data(primary_id, table_id=table_id, ctx=self.ctx)
+        self.assertEqual(table_data["values"][1][0], "Ada")
+        table_formulas = server.get_table_formulas(primary_id, table_name=table_name, ctx=self.ctx)
+        self.assertEqual(table_formulas["tableId"], table_id)
+        updated_table = server.update_table_data(
+            primary_id,
+            [
+                ["name", "score", "team"],
+                ["Ada", 44, "alpha"],
+                ["Grace", 39, "beta"],
+            ],
+            table_id=table_id,
+            ctx=self.ctx,
+        )
+        self.assertGreaterEqual(updated_table.get("updatedCells", 0), 9)
+        appended_table = server.append_table_rows(
+            primary_id,
+            [["Katherine", 41, "gamma"]],
+            table_name=table_name,
+            ctx=self.ctx,
+        )
+        self.assertGreaterEqual(appended_table.get("updates", {}).get("updatedRows", 0), 1)
+        self.assertIn("replies", server.delete_table(primary_id, table_id, ctx=self.ctx))
+        self.assertIn("replies", server.delete_named_range(primary_id, named_range_id, ctx=self.ctx))
 
         batch_cells = server.batch_update_cells(
             primary_id,
