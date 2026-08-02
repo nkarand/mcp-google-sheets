@@ -5,6 +5,7 @@ A Model Context Protocol (MCP) server built with FastMCP for interacting with Go
 """
 
 import base64
+import logging
 import os
 import sys
 from typing import List, Dict, Any, Optional, Union
@@ -25,6 +26,8 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 import google.auth
 
+logger = logging.getLogger(__name__)
+
 # Constants
 SCOPES = ['https://www.googleapis.com/auth/spreadsheets', 'https://www.googleapis.com/auth/drive']
 CREDENTIALS_CONFIG = os.environ.get('CREDENTIALS_CONFIG')
@@ -32,6 +35,15 @@ TOKEN_PATH = os.environ.get('TOKEN_PATH', 'token.json')
 CREDENTIALS_PATH = os.environ.get('CREDENTIALS_PATH', 'credentials.json')
 SERVICE_ACCOUNT_PATH = os.environ.get('SERVICE_ACCOUNT_PATH', 'service_account.json')
 DRIVE_FOLDER_ID = os.environ.get('DRIVE_FOLDER_ID', '')  # Working directory in Google Drive
+
+
+def _configure_logging() -> None:
+    """Configure CLI logging without overriding host application logging."""
+    level_name = os.environ.get("LOG_LEVEL") or ("DEBUG" if os.environ.get("DEBUG") else "INFO")
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=level, stream=sys.stderr, format="%(message)s")
+    logger.setLevel(level)
 
 # Tool filtering configuration
 # Parse enabled tools from environment variable or command-line argument
@@ -86,15 +98,15 @@ async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetCont
                 SERVICE_ACCOUNT_PATH,
                 scopes=SCOPES
             )
-            print("Using service account authentication")
-            print(f"Working with Google Drive folder ID: {DRIVE_FOLDER_ID or 'Not specified'}")
+            logger.info("Using service account authentication")
+            logger.info("Working with Google Drive folder ID: %s", DRIVE_FOLDER_ID or "Not specified")
         except Exception as e:
-            print(f"Error using service account authentication: {e}")
+            logger.error("Error using service account authentication: %s", e)
             creds = None
     
     # Fall back to OAuth flow if service account auth failed or not configured
     if not creds:
-        print("Trying OAuth authentication flow")
+        logger.info("Trying OAuth authentication flow")
         if os.path.exists(TOKEN_PATH):
             with open(TOKEN_PATH, 'r') as token:
                 creds = Credentials.from_authorized_user_info(json.load(token), SCOPES)
@@ -103,15 +115,15 @@ async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetCont
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
                 try:
-                    print("Attempting to refresh expired token...")
+                    logger.info("Attempting to refresh expired token...")
                     creds.refresh(Request())
-                    print("Token refreshed successfully")
+                    logger.info("Token refreshed successfully")
                     # Save the refreshed token
                     with open(TOKEN_PATH, 'w') as token:
                         token.write(creds.to_json())
                 except Exception as refresh_error:
-                    print(f"Token refresh failed: {refresh_error}")
-                    print("Triggering reauthentication flow...")
+                    logger.error("Token refresh failed: %s", refresh_error)
+                    logger.info("Triggering reauthentication flow...")
                     creds = None  # Clear creds to trigger OAuth flow below
 
             # If refresh failed or creds don't exist, run OAuth flow
@@ -123,28 +135,28 @@ async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetCont
                     # Save the credentials for the next run
                     with open(TOKEN_PATH, 'w') as token:
                         token.write(creds.to_json())
-                    print("Successfully authenticated using OAuth flow")
+                    logger.info("Successfully authenticated using OAuth flow")
                 except Exception as e:
-                    print(f"Error with OAuth flow: {e}")
+                    logger.error("Error with OAuth flow: %s", e)
                     creds = None
     
     # Try Application Default Credentials if no creds thus far
     # This will automatically check GOOGLE_APPLICATION_CREDENTIALS, gcloud auth, and metadata service
     if not creds:
         try:
-            print("Attempting to use Application Default Credentials (ADC)")
-            print("ADC will check: GOOGLE_APPLICATION_CREDENTIALS, gcloud auth, and metadata service")
+            logger.info("Attempting to use Application Default Credentials (ADC)")
+            logger.info("ADC will check: GOOGLE_APPLICATION_CREDENTIALS, gcloud auth, and metadata service")
             creds, project = google.auth.default(
                 scopes=SCOPES
             )
-            print(f"Successfully authenticated using ADC for project: {project}")
+            logger.info("Successfully authenticated using ADC for project: %s", project)
         except Exception as e:
-            print(f"Error using Application Default Credentials: {e}")
+            logger.error("Error using Application Default Credentials: %s", e)
             raise Exception("All authentication methods failed. Please configure credentials.")
     
     # Build the services
-    sheets_service = build('sheets', 'v4', credentials=creds)
-    drive_service = build('drive', 'v3', credentials=creds)
+    sheets_service = build('sheets', 'v4', credentials=creds, cache_discovery=False)
+    drive_service = build('drive', 'v3', credentials=creds, cache_discovery=False)
     
     try:
         # Provide the service in the context
@@ -1592,7 +1604,7 @@ def create_spreadsheet(title: str, folder_id: Optional[str] = None, ctx: Context
     spreadsheet_id = spreadsheet.get('id')
     parents = spreadsheet.get('parents')
     folder_info = f" in folder {target_folder_id}" if target_folder_id else " in root"
-    print(f"Spreadsheet created with ID: {spreadsheet_id}{folder_info}")
+    logger.info("Spreadsheet created with ID: %s%s", spreadsheet_id, folder_info)
 
     return {
         'spreadsheetId': spreadsheet_id,
@@ -1679,9 +1691,9 @@ def list_spreadsheets(folder_id: Optional[str] = None, ctx: Context = None) -> L
     # If a specific folder is provided or configured, search only in that folder
     if target_folder_id:
         query += f" and '{target_folder_id}' in parents"
-        print(f"Searching for spreadsheets in folder: {target_folder_id}")
+        logger.info("Searching for spreadsheets in folder: %s", target_folder_id)
     else:
-        print("Searching for spreadsheets in 'My Drive'")
+        logger.info("Searching for spreadsheets in 'My Drive'")
     
     # List spreadsheets
     results = drive_service.files().list(
@@ -1807,11 +1819,11 @@ def list_folders(parent_folder_id: Optional[str] = None, ctx: Context = None) ->
     # If a specific parent folder is provided, search only within that folder
     if parent_folder_id:
         query += f" and '{parent_folder_id}' in parents"
-        print(f"Searching for folders in parent folder: {parent_folder_id}")
+        logger.info("Searching for folders in parent folder: %s", parent_folder_id)
     else:
         # Search in root of My Drive (folders that don't have any parent folders)
         query += " and 'root' in parents"
-        print("Searching for folders in 'My Drive' root")
+        logger.info("Searching for folders in 'My Drive' root")
     
     # List folders
     results = drive_service.files().list(
@@ -1904,6 +1916,116 @@ def _column_index_to_letter(index: int) -> str:
         result = chr(index % 26 + ord('A')) + result
         index = index // 26 - 1
     return result
+
+
+def _letter_to_column_index(letter: str) -> int:
+    """Convert A1 notation letter to 0-based column index ('A'=0, 'Z'=25, 'AA'=26, etc.)"""
+    result = 0
+    for char in letter.upper():
+        result = result * 26 + (ord(char) - ord('A') + 1)
+    return result - 1
+
+
+def _parse_a1_notation(range_str: str) -> Dict[str, int]:
+    """
+    Parse A1 notation range to row/column indices.
+    
+    Args:
+        range_str: A1 notation range (e.g., 'A1:C10')
+    
+    Returns:
+        Dictionary containing applicable indices based on the range format.
+        May include: startRowIndex, endRowIndex, startColumnIndex, endColumnIndex.
+        Not all keys are present for all range formats (e.g., 'A:B' has no row indices).
+    """
+    import re
+    
+    # Match patterns like A1, A1:B2, A:B, 1:10
+    match = re.match(r'^([A-Z]+)?(\d+)?(?::([A-Z]+)?(\d+)?)?$', range_str.upper())
+    
+    if not match:
+        raise ValueError(f"Invalid A1 notation: {range_str}")
+    
+    start_col, start_row, end_col, end_row = match.groups()
+    
+    result = {}
+    
+    # Start column
+    if start_col:
+        result['startColumnIndex'] = _letter_to_column_index(start_col)
+    
+    # Start row (A1 notation is 1-based, convert to 0-based)
+    if start_row:
+        result['startRowIndex'] = int(start_row) - 1
+    
+    # End column (exclusive in API, so add 1)
+    if end_col:
+        result['endColumnIndex'] = _letter_to_column_index(end_col) + 1
+    elif start_col:
+        result['endColumnIndex'] = result['startColumnIndex'] + 1
+    
+    # End row (exclusive in API, so no -1 needed)
+    if end_row:
+        result['endRowIndex'] = int(end_row)
+    elif start_row:
+        result['endRowIndex'] = result['startRowIndex'] + 1
+    
+    return result
+
+
+def _get_sheet_id(sheets_service: Any, spreadsheet_id: str, sheet_name: str) -> Optional[int]:
+    """
+    Get the sheet ID for a given sheet name.
+    
+    Args:
+        sheets_service: Google Sheets service instance
+        spreadsheet_id: The spreadsheet ID
+        sheet_name: The name of the sheet
+    
+    Returns:
+        The sheet ID, or None if not found
+    """
+    try:
+        spreadsheet = sheets_service.spreadsheets().get(
+            spreadsheetId=spreadsheet_id,
+            fields='sheets(properties(title,sheetId))'
+        ).execute()
+        
+        for sheet in spreadsheet.get('sheets', []):
+            if sheet['properties']['title'] == sheet_name:
+                return sheet['properties']['sheetId']
+        
+        return None
+    except Exception:
+        return None
+
+
+def _split_chart_source_ranges(source_range: Dict[str, int]) -> tuple[Dict[str, int], List[Dict[str, int]]]:
+    """
+    Split a chart source range into a domain range and series ranges.
+
+    Google chart ranges must be either a single row or a single column. For the common
+    table shape (first column labels, remaining columns numeric series), split by column.
+    """
+    start_col = source_range.get("startColumnIndex")
+    end_col = source_range.get("endColumnIndex")
+
+    if start_col is None or end_col is None or end_col - start_col <= 1:
+        return source_range, [source_range]
+
+    domain_range = {
+        **source_range,
+        "endColumnIndex": start_col + 1,
+    }
+    series_ranges = [
+        {
+            **source_range,
+            "startColumnIndex": col,
+            "endColumnIndex": col + 1,
+        }
+        for col in range(start_col + 1, end_col)
+    ]
+    return domain_range, series_ranges
 
 
 @tool(
@@ -2074,12 +2196,230 @@ def batch_update(spreadsheet_id: str,
     return result
 
 
+@tool(
+    annotations=ToolAnnotations(
+        title="Add Chart",
+        destructiveHint=True,
+    ),
+)
+def add_chart(spreadsheet_id: str,
+              sheet: str,
+              chart_type: str,
+              data_range: str,
+              title: Optional[str] = None,
+              x_axis_label: Optional[str] = None,
+              y_axis_label: Optional[str] = None,
+              position_x: int = 0,
+              position_y: int = 0,
+              width: int = 600,
+              height: int = 400,
+              ctx: Context = None) -> Dict[str, Any]:
+    """
+    Add a chart to a Google Spreadsheet.
+    
+    Creates a chart from the specified data range with customizable type, title, and positioning.
+    The chart is added as a floating element on the sheet.
+    
+    Args:
+        spreadsheet_id: The ID of the spreadsheet (found in the URL)
+        sheet: The name of the sheet containing the data
+        chart_type: Type of chart to create. Supported types:
+                   - COLUMN: Vertical bar chart
+                   - BAR: Horizontal bar chart
+                   - LINE: Line chart
+                   - AREA: Area chart
+                   - PIE: Pie chart
+                   - SCATTER: Scatter plot
+                   - COMBO: Combination chart
+                   - HISTOGRAM: Histogram
+        data_range: A1 notation range for chart data (e.g., 'A1:C10'). 
+                   The first row is typically treated as headers.
+        title: Optional title for the chart
+        x_axis_label: Optional label for the X axis (bottom axis)
+        y_axis_label: Optional label for the Y axis (left axis)
+        position_x: Horizontal position offset in pixels from the top-left corner (default: 0)
+        position_y: Vertical position offset in pixels from the top-left corner (default: 0)
+        width: Width of the chart in pixels (default: 600)
+        height: Height of the chart in pixels (default: 400)
+    
+    Returns:
+        Result of the chart creation operation
+    
+    Examples:
+        Create a column chart showing sales data:
+        add_chart(
+            spreadsheet_id="abc123",
+            sheet="Sales",
+            chart_type="COLUMN",
+            data_range="A1:B13",
+            title="Monthly Sales",
+            x_axis_label="Month",
+            y_axis_label="Revenue ($)"
+        )
+        
+        Create a pie chart for market share:
+        add_chart(
+            spreadsheet_id="abc123",
+            sheet="Market",
+            chart_type="PIE",
+            data_range="A1:B5",
+            title="Market Share by Product"
+        )
+    """
+    sheets_service = ctx.request_context.lifespan_context.sheets_service
+    
+    # Validate chart type
+    valid_chart_types = ['COLUMN', 'BAR', 'LINE', 'AREA', 'PIE', 'SCATTER', 'COMBO', 'HISTOGRAM']
+    if chart_type.upper() not in valid_chart_types:
+        return {
+            "error": f"Invalid chart type '{chart_type}'. Must be one of: {', '.join(valid_chart_types)}"
+        }
+    
+    chart_type = chart_type.upper()
+    
+    # Get sheet ID
+    sheet_id = _get_sheet_id(sheets_service, spreadsheet_id, sheet)
+    if sheet_id is None:
+        return {"error": f"Sheet '{sheet}' not found in spreadsheet"}
+    
+    # Parse the A1 notation range
+    try:
+        range_indices = _parse_a1_notation(data_range)
+    except ValueError as e:
+        return {"error": str(e)}
+    
+    # Build the source range for the chart
+    source_range = {
+        "sheetId": sheet_id,
+        **range_indices
+    }
+    domain_range, series_ranges = _split_chart_source_ranges(source_range)
+    
+    # Build chart specification based on chart type
+    if chart_type == "PIE":
+        # Pie charts use a different spec structure
+        chart_spec = {
+            "pieChart": {
+                "legendPosition": "RIGHT_LEGEND",
+                "domain": {
+                    "sourceRange": {
+                        "sources": [domain_range]
+                    }
+                },
+                "series": {
+                    "sourceRange": {
+                        "sources": [series_ranges[0]]
+                    }
+                }
+            }
+        }
+        if title:
+            chart_spec["title"] = title
+    else:
+        # All other chart types use basicChart spec
+        chart_spec = {
+            "basicChart": {
+                "chartType": chart_type,
+                "legendPosition": "RIGHT_LEGEND",
+                "axis": [],
+                "domains": [{
+                    "domain": {
+                        "sourceRange": {
+                            "sources": [domain_range]
+                        }
+                    }
+                }],
+                "series": [
+                    {
+                        "series": {
+                            "sourceRange": {
+                                "sources": [series_range]
+                            }
+                        },
+                        "targetAxis": "LEFT_AXIS"
+                    }
+                    for series_range in series_ranges
+                ],
+                "headerCount": 1
+            }
+        }
+        
+        # Add title if provided
+        if title:
+            chart_spec["title"] = title
+        
+        # Add axis labels if provided
+        if x_axis_label:
+            chart_spec["basicChart"]["axis"].append({
+                "position": "BOTTOM_AXIS",
+                "title": x_axis_label
+            })
+        else:
+            chart_spec["basicChart"]["axis"].append({
+                "position": "BOTTOM_AXIS"
+            })
+        
+        if y_axis_label:
+            chart_spec["basicChart"]["axis"].append({
+                "position": "LEFT_AXIS",
+                "title": y_axis_label
+            })
+        else:
+            chart_spec["basicChart"]["axis"].append({
+                "position": "LEFT_AXIS"
+            })
+    
+    # Build the add chart request
+    request_body = {
+        "requests": [{
+            "addChart": {
+                "chart": {
+                    "spec": chart_spec,
+                    "position": {
+                        "overlayPosition": {
+                            "anchorCell": {
+                                "sheetId": sheet_id,
+                                "rowIndex": 0,
+                                "columnIndex": 0
+                            },
+                            "offsetXPixels": position_x,
+                            "offsetYPixels": position_y,
+                            "widthPixels": width,
+                            "heightPixels": height
+                        }
+                    }
+                }
+            }
+        }]
+    }
+    
+    # Execute the request
+    try:
+        result = sheets_service.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body=request_body
+        ).execute()
+        
+        return {
+            "success": True,
+            "message": f"Chart '{title or chart_type}' added successfully",
+            "chartId": result.get('replies', [{}])[0].get('addChart', {}).get('chart', {}).get('chartId'),
+            "result": result
+        }
+    except Exception as e:
+        return {
+            "error": f"Failed to add chart: {str(e)}"
+        }
+
+
 def main():
+    _configure_logging()
+
     # Log tool filtering configuration if enabled
     if ENABLED_TOOLS is not None:
-        print(f"Tool filtering enabled. Active tools: {', '.join(sorted(ENABLED_TOOLS))}")
+        logger.info("Tool filtering enabled. Active tools: %s", ', '.join(sorted(ENABLED_TOOLS)))
     else:
-        print("Tool filtering disabled. All tools are enabled.")
+        logger.info("Tool filtering disabled. All tools are enabled.")
     
     # Run the server
     transport = "stdio"
