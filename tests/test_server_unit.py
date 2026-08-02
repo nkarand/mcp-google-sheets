@@ -92,9 +92,17 @@ class RecordingSpreadsheetsResource:
                                 "startColumnIndex": 0,
                                 "endColumnIndex": 2,
                             },
-                            "columns": [
-                                {"name": "Name", "columnType": "TEXT"},
-                                {"name": "Score", "columnType": "NUMBER"},
+                            "columnProperties": [
+                                {
+                                    "columnIndex": 0,
+                                    "columnName": "Name",
+                                    "columnType": "TEXT",
+                                },
+                                {
+                                    "columnIndex": 1,
+                                    "columnName": "Score",
+                                    "columnType": "NUMBER",
+                                },
                             ],
                         }
                     ],
@@ -898,7 +906,7 @@ class CustomRangeAndTableToolTests(unittest.TestCase):
         _, delete_call = sheets_service.spreadsheets_resource.calls[-1]
 
         self.assertEqual(
-            create_call["body"]["requests"][0]["addTable"],
+            create_call["body"]["requests"][0]["addTable"]["table"],
             {
                 "range": {
                     "sheetId": 123,

@@ -939,9 +939,9 @@ def list_tables(spreadsheet_id: str,
         a1 = _grid_range_to_a1(grid_range, sheet_title) if sheet_title else None
 
         columns = []
-        for col in table.get('columns', []):
+        for col in table.get('columnProperties', []):
             columns.append({
-                'name': col.get('name'),
+                'name': col.get('columnName'),
                 'type': col.get('columnType'),
             })
 
@@ -1205,7 +1205,7 @@ def create_table(spreadsheet_id: str,
     if sheet_id is None:
         return {"error": f"Sheet '{sheet}' not found"}
 
-    add_table_request = {
+    table = {
         "range": {
             "sheetId": sheet_id,
             "startRowIndex": start_row,
@@ -1215,13 +1215,15 @@ def create_table(spreadsheet_id: str,
         }
     }
     if name:
-        add_table_request["name"] = name
+        table["name"] = name
 
     result = sheets_service.spreadsheets().batchUpdate(
         spreadsheetId=spreadsheet_id,
         body={
             "requests": [{
-                "addTable": add_table_request
+                "addTable": {
+                    "table": table
+                }
             }]
         }
     ).execute()
