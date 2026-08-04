@@ -100,6 +100,27 @@ def _build_google_service(api_name: str, api_version: str, credentials: Any) -> 
     )
 
 
+def _save_oauth_token(credentials: Credentials) -> None:
+    """Persist OAuth credentials without exposing the token to other users."""
+    descriptor = os.open(
+        TOKEN_PATH,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        0o600,
+    )
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, 0o600)
+        else:
+            os.chmod(TOKEN_PATH, 0o600)
+        token_file = os.fdopen(descriptor, "w", encoding="utf-8")
+        descriptor = -1
+        with token_file:
+            token_file.write(credentials.to_json())
+    finally:
+        if descriptor != -1:
+            os.close(descriptor)
+
+
 @asynccontextmanager
 async def spreadsheet_lifespan(server: MCPServer) -> AsyncIterator[SpreadsheetContext]:
     """Manage Google Spreadsheet API connection lifecycle"""
@@ -138,8 +159,7 @@ async def spreadsheet_lifespan(server: MCPServer) -> AsyncIterator[SpreadsheetCo
                     creds.refresh(Request())
                     logger.info("Token refreshed successfully")
                     # Save the refreshed token
-                    with open(TOKEN_PATH, 'w') as token:
-                        token.write(creds.to_json())
+                    _save_oauth_token(creds)
                 except Exception as refresh_error:
                     logger.error("Token refresh failed: %s", refresh_error)
                     logger.info("Triggering reauthentication flow...")
@@ -149,11 +169,13 @@ async def spreadsheet_lifespan(server: MCPServer) -> AsyncIterator[SpreadsheetCo
             if not creds:
                 try:
                     flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_PATH, SCOPES)
-                    creds = flow.run_local_server(port=0)
+                    creds = flow.run_local_server(
+                        port=0,
+                        authorization_prompt_message=None,
+                    )
 
                     # Save the credentials for the next run
-                    with open(TOKEN_PATH, 'w') as token:
-                        token.write(creds.to_json())
+                    _save_oauth_token(creds)
                     logger.info("Successfully authenticated using OAuth flow")
                 except Exception as e:
                     logger.error("Error with OAuth flow: %s", e)
