@@ -1,10 +1,11 @@
 #!/usr/bin/env python
 """
 Google Spreadsheet MCP Server
-A Model Context Protocol (MCP) server built with FastMCP for interacting with Google Sheets.
+A Model Context Protocol (MCP) server for interacting with Google Sheets.
 """
 
 import base64
+import logging
 import os
 import sys
 from typing import List, Dict, Any, Optional, Union
@@ -14,16 +15,21 @@ from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
 # MCP imports
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.mcpserver import MCPServer, Context
 from mcp.types import ToolAnnotations
 
 # Google API imports
+import httplib2
+from google_auth_httplib2 import AuthorizedHttp
 from google.oauth2.credentials import Credentials
 from google.oauth2 import service_account
 from google.auth.transport.requests import Request
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
+from googleapiclient.http import HttpRequest
 import google.auth
+
+logger = logging.getLogger(__name__)
 
 # Constants
 SCOPES = ['https://www.googleapis.com/auth/spreadsheets', 'https://www.googleapis.com/auth/drive']
@@ -32,6 +38,15 @@ TOKEN_PATH = os.environ.get('TOKEN_PATH', 'token.json')
 CREDENTIALS_PATH = os.environ.get('CREDENTIALS_PATH', 'credentials.json')
 SERVICE_ACCOUNT_PATH = os.environ.get('SERVICE_ACCOUNT_PATH', 'service_account.json')
 DRIVE_FOLDER_ID = os.environ.get('DRIVE_FOLDER_ID', '')  # Working directory in Google Drive
+
+
+def _configure_logging() -> None:
+    """Configure CLI logging without overriding host application logging."""
+    level_name = os.environ.get("LOG_LEVEL") or ("DEBUG" if os.environ.get("DEBUG") else "INFO")
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=level, stream=sys.stderr, format="%(message)s")
+    logger.setLevel(level)
 
 # Tool filtering configuration
 # Parse enabled tools from environment variable or command-line argument
@@ -69,8 +84,24 @@ class SpreadsheetContext:
     folder_id: Optional[str] = None
 
 
+def _build_google_service(api_name: str, api_version: str, credentials: Any) -> Any:
+    """Build a Google API service with a fresh HTTP transport per request."""
+    def build_request(unused_http, *args, **kwargs):
+        request_http = AuthorizedHttp(credentials, http=httplib2.Http())
+        return HttpRequest(request_http, *args, **kwargs)
+
+    discovery_http = AuthorizedHttp(credentials, http=httplib2.Http())
+    return build(
+        api_name,
+        api_version,
+        requestBuilder=build_request,
+        http=discovery_http,
+        cache_discovery=False,
+    )
+
+
 @asynccontextmanager
-async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetContext]:
+async def spreadsheet_lifespan(server: MCPServer) -> AsyncIterator[SpreadsheetContext]:
     """Manage Google Spreadsheet API connection lifecycle"""
     # Authenticate and build the service
     creds = None
@@ -86,15 +117,15 @@ async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetCont
                 SERVICE_ACCOUNT_PATH,
                 scopes=SCOPES
             )
-            print("Using service account authentication")
-            print(f"Working with Google Drive folder ID: {DRIVE_FOLDER_ID or 'Not specified'}")
+            logger.info("Using service account authentication")
+            logger.info("Working with Google Drive folder ID: %s", DRIVE_FOLDER_ID or "Not specified")
         except Exception as e:
-            print(f"Error using service account authentication: {e}")
+            logger.error("Error using service account authentication: %s", e)
             creds = None
     
     # Fall back to OAuth flow if service account auth failed or not configured
     if not creds:
-        print("Trying OAuth authentication flow")
+        logger.info("Trying OAuth authentication flow")
         if os.path.exists(TOKEN_PATH):
             with open(TOKEN_PATH, 'r') as token:
                 creds = Credentials.from_authorized_user_info(json.load(token), SCOPES)
@@ -103,15 +134,15 @@ async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetCont
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
                 try:
-                    print("Attempting to refresh expired token...")
+                    logger.info("Attempting to refresh expired token...")
                     creds.refresh(Request())
-                    print("Token refreshed successfully")
+                    logger.info("Token refreshed successfully")
                     # Save the refreshed token
                     with open(TOKEN_PATH, 'w') as token:
                         token.write(creds.to_json())
                 except Exception as refresh_error:
-                    print(f"Token refresh failed: {refresh_error}")
-                    print("Triggering reauthentication flow...")
+                    logger.error("Token refresh failed: %s", refresh_error)
+                    logger.info("Triggering reauthentication flow...")
                     creds = None  # Clear creds to trigger OAuth flow below
 
             # If refresh failed or creds don't exist, run OAuth flow
@@ -123,28 +154,30 @@ async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetCont
                     # Save the credentials for the next run
                     with open(TOKEN_PATH, 'w') as token:
                         token.write(creds.to_json())
-                    print("Successfully authenticated using OAuth flow")
+                    logger.info("Successfully authenticated using OAuth flow")
                 except Exception as e:
-                    print(f"Error with OAuth flow: {e}")
+                    logger.error("Error with OAuth flow: %s", e)
                     creds = None
     
     # Try Application Default Credentials if no creds thus far
     # This will automatically check GOOGLE_APPLICATION_CREDENTIALS, gcloud auth, and metadata service
     if not creds:
         try:
-            print("Attempting to use Application Default Credentials (ADC)")
-            print("ADC will check: GOOGLE_APPLICATION_CREDENTIALS, gcloud auth, and metadata service")
+            logger.info("Attempting to use Application Default Credentials (ADC)")
+            logger.info("ADC will check: GOOGLE_APPLICATION_CREDENTIALS, gcloud auth, and metadata service")
             creds, project = google.auth.default(
                 scopes=SCOPES
             )
-            print(f"Successfully authenticated using ADC for project: {project}")
+            logger.info("Successfully authenticated using ADC for project: %s", project)
         except Exception as e:
-            print(f"Error using Application Default Credentials: {e}")
+            logger.error("Error using Application Default Credentials: %s", e)
             raise Exception("All authentication methods failed. Please configure credentials.")
     
     # Build the services
-    sheets_service = build('sheets', 'v4', credentials=creds)
-    drive_service = build('drive', 'v3', credentials=creds)
+    # MCP SDK 2 runs synchronous handlers in worker threads. Each generated
+    # Google request therefore receives its own non-shared httplib2 transport.
+    sheets_service = _build_google_service('sheets', 'v4', creds)
+    drive_service = _build_google_service('drive', 'v3', creds)
     
     try:
         # Provide the service in the context
@@ -167,12 +200,12 @@ try:
 except ValueError:
     _resolved_port = 8000
 
-# Initialize the MCP server with explicit host/port to ensure binding as configured
-mcp = FastMCP("Google Spreadsheet",
-              dependencies=["google-auth", "google-auth-oauthlib", "google-api-python-client"],
-              lifespan=spreadsheet_lifespan,
-              host=_resolved_host,
-              port=_resolved_port)
+# Transport-specific settings are passed to run() in MCP SDK 2.
+mcp = MCPServer(
+    "Google Spreadsheet",
+    dependencies=["google-auth", "google-auth-oauthlib", "google-api-python-client"],
+    lifespan=spreadsheet_lifespan,
+)
 
 
 def tool(annotations: Optional[ToolAnnotations] = None):
@@ -209,7 +242,7 @@ def tool(annotations: Optional[ToolAnnotations] = None):
 @tool(
     annotations=ToolAnnotations(
         title="Get Sheet Data",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_sheet_data(spreadsheet_id: str,
@@ -268,7 +301,7 @@ def get_sheet_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Sheet Formulas",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_sheet_formulas(spreadsheet_id: str,
@@ -308,7 +341,7 @@ def get_sheet_formulas(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Update Cells",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def update_cells(spreadsheet_id: str,
@@ -352,7 +385,7 @@ def update_cells(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Batch Update Cells",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def batch_update_cells(spreadsheet_id: str,
@@ -399,7 +432,7 @@ def batch_update_cells(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Add Rows",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def add_rows(spreadsheet_id: str,
@@ -462,7 +495,7 @@ def add_rows(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Add Columns",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def add_columns(spreadsheet_id: str,
@@ -525,7 +558,7 @@ def add_columns(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="List Sheets",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_sheets(spreadsheet_id: str, ctx: Context = None) -> List[str]:
@@ -583,7 +616,7 @@ def _grid_range_to_a1(grid_range: Dict[str, Any], sheet_title: str) -> str:
 @tool(
     annotations=ToolAnnotations(
         title="List Named Ranges",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_named_ranges(spreadsheet_id: str,
@@ -633,7 +666,7 @@ def list_named_ranges(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Named Range Data",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_named_range_data(spreadsheet_id: str,
@@ -670,7 +703,7 @@ def get_named_range_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Named Range Formulas",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_named_range_formulas(spreadsheet_id: str,
@@ -708,7 +741,7 @@ def get_named_range_formulas(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Update Named Range Data",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def update_named_range_data(spreadsheet_id: str,
@@ -743,7 +776,7 @@ def update_named_range_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Create Named Range",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def create_named_range(spreadsheet_id: str,
@@ -808,7 +841,7 @@ def create_named_range(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Delete Named Range",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def delete_named_range(spreadsheet_id: str,
@@ -879,7 +912,7 @@ def _find_table(sheets_service, spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="List Tables",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_tables(spreadsheet_id: str,
@@ -906,9 +939,9 @@ def list_tables(spreadsheet_id: str,
         a1 = _grid_range_to_a1(grid_range, sheet_title) if sheet_title else None
 
         columns = []
-        for col in table.get('columns', []):
+        for col in table.get('columnProperties', []):
             columns.append({
-                'name': col.get('name'),
+                'name': col.get('columnName'),
                 'type': col.get('columnType'),
             })
 
@@ -926,7 +959,7 @@ def list_tables(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Table Data",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_table_data(spreadsheet_id: str,
@@ -977,7 +1010,7 @@ def get_table_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Table Formulas",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_table_formulas(spreadsheet_id: str,
@@ -1030,7 +1063,7 @@ def get_table_formulas(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Update Table Data",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def update_table_data(spreadsheet_id: str,
@@ -1080,7 +1113,7 @@ def update_table_data(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Append Table Rows",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def append_table_rows(spreadsheet_id: str,
@@ -1131,7 +1164,7 @@ def append_table_rows(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Create Table",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def create_table(spreadsheet_id: str,
@@ -1172,7 +1205,7 @@ def create_table(spreadsheet_id: str,
     if sheet_id is None:
         return {"error": f"Sheet '{sheet}' not found"}
 
-    add_table_request = {
+    table = {
         "range": {
             "sheetId": sheet_id,
             "startRowIndex": start_row,
@@ -1182,13 +1215,15 @@ def create_table(spreadsheet_id: str,
         }
     }
     if name:
-        add_table_request["name"] = name
+        table["name"] = name
 
     result = sheets_service.spreadsheets().batchUpdate(
         spreadsheetId=spreadsheet_id,
         body={
             "requests": [{
-                "addTable": add_table_request
+                "addTable": {
+                    "table": table
+                }
             }]
         }
     ).execute()
@@ -1199,7 +1234,7 @@ def create_table(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Delete Table",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def delete_table(spreadsheet_id: str,
@@ -1237,7 +1272,7 @@ def delete_table(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Copy Sheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def copy_sheet(src_spreadsheet: str,
@@ -1316,7 +1351,7 @@ def copy_sheet(src_spreadsheet: str,
 @tool(
     annotations=ToolAnnotations(
         title="Rename Sheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def rename_sheet(spreadsheet: str,
@@ -1375,7 +1410,7 @@ def rename_sheet(spreadsheet: str,
 @tool(
     annotations=ToolAnnotations(
         title="Get Multiple Sheet Data",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_multiple_sheet_data(queries: List[Dict[str, str]],
@@ -1428,7 +1463,7 @@ def get_multiple_sheet_data(queries: List[Dict[str, str]],
 @tool(
     annotations=ToolAnnotations(
         title="Get Multiple Spreadsheet Summary",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def get_multiple_spreadsheet_summary(spreadsheet_ids: List[str],
@@ -1520,7 +1555,7 @@ def get_multiple_spreadsheet_summary(spreadsheet_ids: List[str],
 
 
 @mcp.resource("spreadsheet://{spreadsheet_id}/info")
-def get_spreadsheet_info(spreadsheet_id: str) -> str:
+def get_spreadsheet_info(spreadsheet_id: str, ctx: Context) -> str:
     """
     Get basic information about a Google Spreadsheet.
     
@@ -1530,9 +1565,7 @@ def get_spreadsheet_info(spreadsheet_id: str) -> str:
     Returns:
         JSON string with spreadsheet information
     """
-    # Access the context through mcp.get_lifespan_context() for resources
-    context = mcp.get_lifespan_context()
-    sheets_service = context.sheets_service
+    sheets_service = ctx.request_context.lifespan_context.sheets_service
     
     # Get spreadsheet metadata
     spreadsheet = sheets_service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
@@ -1556,7 +1589,7 @@ def get_spreadsheet_info(spreadsheet_id: str) -> str:
 @tool(
     annotations=ToolAnnotations(
         title="Create Spreadsheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def create_spreadsheet(title: str, folder_id: Optional[str] = None, ctx: Context = None) -> Dict[str, Any]:
@@ -1592,7 +1625,7 @@ def create_spreadsheet(title: str, folder_id: Optional[str] = None, ctx: Context
     spreadsheet_id = spreadsheet.get('id')
     parents = spreadsheet.get('parents')
     folder_info = f" in folder {target_folder_id}" if target_folder_id else " in root"
-    print(f"Spreadsheet created with ID: {spreadsheet_id}{folder_info}")
+    logger.info("Spreadsheet created with ID: %s%s", spreadsheet_id, folder_info)
 
     return {
         'spreadsheetId': spreadsheet_id,
@@ -1604,7 +1637,7 @@ def create_spreadsheet(title: str, folder_id: Optional[str] = None, ctx: Context
 @tool(
     annotations=ToolAnnotations(
         title="Create Sheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def create_sheet(spreadsheet_id: str,
@@ -1655,7 +1688,7 @@ def create_sheet(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="List Spreadsheets",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_spreadsheets(folder_id: Optional[str] = None, ctx: Context = None) -> List[Dict[str, str]]:
@@ -1679,9 +1712,9 @@ def list_spreadsheets(folder_id: Optional[str] = None, ctx: Context = None) -> L
     # If a specific folder is provided or configured, search only in that folder
     if target_folder_id:
         query += f" and '{target_folder_id}' in parents"
-        print(f"Searching for spreadsheets in folder: {target_folder_id}")
+        logger.info("Searching for spreadsheets in folder: %s", target_folder_id)
     else:
-        print("Searching for spreadsheets in 'My Drive'")
+        logger.info("Searching for spreadsheets in 'My Drive'")
     
     # List spreadsheets
     results = drive_service.files().list(
@@ -1701,7 +1734,7 @@ def list_spreadsheets(folder_id: Optional[str] = None, ctx: Context = None) -> L
 @tool(
     annotations=ToolAnnotations(
         title="Share Spreadsheet",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def share_spreadsheet(spreadsheet_id: str,
@@ -1785,7 +1818,7 @@ def share_spreadsheet(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="List Folders",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def list_folders(parent_folder_id: Optional[str] = None, ctx: Context = None) -> List[Dict[str, str]]:
@@ -1807,11 +1840,11 @@ def list_folders(parent_folder_id: Optional[str] = None, ctx: Context = None) ->
     # If a specific parent folder is provided, search only within that folder
     if parent_folder_id:
         query += f" and '{parent_folder_id}' in parents"
-        print(f"Searching for folders in parent folder: {parent_folder_id}")
+        logger.info("Searching for folders in parent folder: %s", parent_folder_id)
     else:
         # Search in root of My Drive (folders that don't have any parent folders)
         query += " and 'root' in parents"
-        print("Searching for folders in 'My Drive' root")
+        logger.info("Searching for folders in 'My Drive' root")
     
     # List folders
     results = drive_service.files().list(
@@ -1840,7 +1873,7 @@ def list_folders(parent_folder_id: Optional[str] = None, ctx: Context = None) ->
 @tool(
     annotations=ToolAnnotations(
         title="Search Spreadsheets by Name or Content",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def search_spreadsheets(query: str,
@@ -1906,10 +1939,120 @@ def _column_index_to_letter(index: int) -> str:
     return result
 
 
+def _letter_to_column_index(letter: str) -> int:
+    """Convert A1 notation letter to 0-based column index ('A'=0, 'Z'=25, 'AA'=26, etc.)"""
+    result = 0
+    for char in letter.upper():
+        result = result * 26 + (ord(char) - ord('A') + 1)
+    return result - 1
+
+
+def _parse_a1_notation(range_str: str) -> Dict[str, int]:
+    """
+    Parse A1 notation range to row/column indices.
+    
+    Args:
+        range_str: A1 notation range (e.g., 'A1:C10')
+    
+    Returns:
+        Dictionary containing applicable indices based on the range format.
+        May include: startRowIndex, endRowIndex, startColumnIndex, endColumnIndex.
+        Not all keys are present for all range formats (e.g., 'A:B' has no row indices).
+    """
+    import re
+    
+    # Match patterns like A1, A1:B2, A:B, 1:10
+    match = re.match(r'^([A-Z]+)?(\d+)?(?::([A-Z]+)?(\d+)?)?$', range_str.upper())
+    
+    if not match:
+        raise ValueError(f"Invalid A1 notation: {range_str}")
+    
+    start_col, start_row, end_col, end_row = match.groups()
+    
+    result = {}
+    
+    # Start column
+    if start_col:
+        result['startColumnIndex'] = _letter_to_column_index(start_col)
+    
+    # Start row (A1 notation is 1-based, convert to 0-based)
+    if start_row:
+        result['startRowIndex'] = int(start_row) - 1
+    
+    # End column (exclusive in API, so add 1)
+    if end_col:
+        result['endColumnIndex'] = _letter_to_column_index(end_col) + 1
+    elif start_col:
+        result['endColumnIndex'] = result['startColumnIndex'] + 1
+    
+    # End row (exclusive in API, so no -1 needed)
+    if end_row:
+        result['endRowIndex'] = int(end_row)
+    elif start_row:
+        result['endRowIndex'] = result['startRowIndex'] + 1
+    
+    return result
+
+
+def _get_sheet_id(sheets_service: Any, spreadsheet_id: str, sheet_name: str) -> Optional[int]:
+    """
+    Get the sheet ID for a given sheet name.
+    
+    Args:
+        sheets_service: Google Sheets service instance
+        spreadsheet_id: The spreadsheet ID
+        sheet_name: The name of the sheet
+    
+    Returns:
+        The sheet ID, or None if not found
+    """
+    try:
+        spreadsheet = sheets_service.spreadsheets().get(
+            spreadsheetId=spreadsheet_id,
+            fields='sheets(properties(title,sheetId))'
+        ).execute()
+        
+        for sheet in spreadsheet.get('sheets', []):
+            if sheet['properties']['title'] == sheet_name:
+                return sheet['properties']['sheetId']
+        
+        return None
+    except Exception:
+        return None
+
+
+def _split_chart_source_ranges(source_range: Dict[str, int]) -> tuple[Dict[str, int], List[Dict[str, int]]]:
+    """
+    Split a chart source range into a domain range and series ranges.
+
+    Google chart ranges must be either a single row or a single column. For the common
+    table shape (first column labels, remaining columns numeric series), split by column.
+    """
+    start_col = source_range.get("startColumnIndex")
+    end_col = source_range.get("endColumnIndex")
+
+    if start_col is None or end_col is None or end_col - start_col <= 1:
+        return source_range, [source_range]
+
+    domain_range = {
+        **source_range,
+        "endColumnIndex": start_col + 1,
+    }
+    series_ranges = [
+        {
+            **source_range,
+            "startColumnIndex": col,
+            "endColumnIndex": col + 1,
+        }
+        for col in range(start_col + 1, end_col)
+    ]
+    return domain_range, series_ranges
+
+
 @tool(
     annotations=ToolAnnotations(
         title="Find Cells",
-        readOnlyHint=True,
+        read_only_hint=True,
     ),
 )
 def find_in_spreadsheet(spreadsheet_id: str,
@@ -1992,7 +2135,7 @@ def find_in_spreadsheet(spreadsheet_id: str,
 @tool(
     annotations=ToolAnnotations(
         title="Batch Update",
-        destructiveHint=True,
+        destructive_hint=True,
     ),
 )
 def batch_update(spreadsheet_id: str,
@@ -2074,12 +2217,230 @@ def batch_update(spreadsheet_id: str,
     return result
 
 
+@tool(
+    annotations=ToolAnnotations(
+        title="Add Chart",
+        destructive_hint=True,
+    ),
+)
+def add_chart(spreadsheet_id: str,
+              sheet: str,
+              chart_type: str,
+              data_range: str,
+              title: Optional[str] = None,
+              x_axis_label: Optional[str] = None,
+              y_axis_label: Optional[str] = None,
+              position_x: int = 0,
+              position_y: int = 0,
+              width: int = 600,
+              height: int = 400,
+              ctx: Context = None) -> Dict[str, Any]:
+    """
+    Add a chart to a Google Spreadsheet.
+    
+    Creates a chart from the specified data range with customizable type, title, and positioning.
+    The chart is added as a floating element on the sheet.
+    
+    Args:
+        spreadsheet_id: The ID of the spreadsheet (found in the URL)
+        sheet: The name of the sheet containing the data
+        chart_type: Type of chart to create. Supported types:
+                   - COLUMN: Vertical bar chart
+                   - BAR: Horizontal bar chart
+                   - LINE: Line chart
+                   - AREA: Area chart
+                   - PIE: Pie chart
+                   - SCATTER: Scatter plot
+                   - COMBO: Combination chart
+                   - HISTOGRAM: Histogram
+        data_range: A1 notation range for chart data (e.g., 'A1:C10'). 
+                   The first row is typically treated as headers.
+        title: Optional title for the chart
+        x_axis_label: Optional label for the X axis (bottom axis)
+        y_axis_label: Optional label for the Y axis (left axis)
+        position_x: Horizontal position offset in pixels from the top-left corner (default: 0)
+        position_y: Vertical position offset in pixels from the top-left corner (default: 0)
+        width: Width of the chart in pixels (default: 600)
+        height: Height of the chart in pixels (default: 400)
+    
+    Returns:
+        Result of the chart creation operation
+    
+    Examples:
+        Create a column chart showing sales data:
+        add_chart(
+            spreadsheet_id="abc123",
+            sheet="Sales",
+            chart_type="COLUMN",
+            data_range="A1:B13",
+            title="Monthly Sales",
+            x_axis_label="Month",
+            y_axis_label="Revenue ($)"
+        )
+        
+        Create a pie chart for market share:
+        add_chart(
+            spreadsheet_id="abc123",
+            sheet="Market",
+            chart_type="PIE",
+            data_range="A1:B5",
+            title="Market Share by Product"
+        )
+    """
+    sheets_service = ctx.request_context.lifespan_context.sheets_service
+    
+    # Validate chart type
+    valid_chart_types = ['COLUMN', 'BAR', 'LINE', 'AREA', 'PIE', 'SCATTER', 'COMBO', 'HISTOGRAM']
+    if chart_type.upper() not in valid_chart_types:
+        return {
+            "error": f"Invalid chart type '{chart_type}'. Must be one of: {', '.join(valid_chart_types)}"
+        }
+    
+    chart_type = chart_type.upper()
+    
+    # Get sheet ID
+    sheet_id = _get_sheet_id(sheets_service, spreadsheet_id, sheet)
+    if sheet_id is None:
+        return {"error": f"Sheet '{sheet}' not found in spreadsheet"}
+    
+    # Parse the A1 notation range
+    try:
+        range_indices = _parse_a1_notation(data_range)
+    except ValueError as e:
+        return {"error": str(e)}
+    
+    # Build the source range for the chart
+    source_range = {
+        "sheetId": sheet_id,
+        **range_indices
+    }
+    domain_range, series_ranges = _split_chart_source_ranges(source_range)
+    
+    # Build chart specification based on chart type
+    if chart_type == "PIE":
+        # Pie charts use a different spec structure
+        chart_spec = {
+            "pieChart": {
+                "legendPosition": "RIGHT_LEGEND",
+                "domain": {
+                    "sourceRange": {
+                        "sources": [domain_range]
+                    }
+                },
+                "series": {
+                    "sourceRange": {
+                        "sources": [series_ranges[0]]
+                    }
+                }
+            }
+        }
+        if title:
+            chart_spec["title"] = title
+    else:
+        # All other chart types use basicChart spec
+        chart_spec = {
+            "basicChart": {
+                "chartType": chart_type,
+                "legendPosition": "RIGHT_LEGEND",
+                "axis": [],
+                "domains": [{
+                    "domain": {
+                        "sourceRange": {
+                            "sources": [domain_range]
+                        }
+                    }
+                }],
+                "series": [
+                    {
+                        "series": {
+                            "sourceRange": {
+                                "sources": [series_range]
+                            }
+                        },
+                        "targetAxis": "LEFT_AXIS"
+                    }
+                    for series_range in series_ranges
+                ],
+                "headerCount": 1
+            }
+        }
+        
+        # Add title if provided
+        if title:
+            chart_spec["title"] = title
+        
+        # Add axis labels if provided
+        if x_axis_label:
+            chart_spec["basicChart"]["axis"].append({
+                "position": "BOTTOM_AXIS",
+                "title": x_axis_label
+            })
+        else:
+            chart_spec["basicChart"]["axis"].append({
+                "position": "BOTTOM_AXIS"
+            })
+        
+        if y_axis_label:
+            chart_spec["basicChart"]["axis"].append({
+                "position": "LEFT_AXIS",
+                "title": y_axis_label
+            })
+        else:
+            chart_spec["basicChart"]["axis"].append({
+                "position": "LEFT_AXIS"
+            })
+    
+    # Build the add chart request
+    request_body = {
+        "requests": [{
+            "addChart": {
+                "chart": {
+                    "spec": chart_spec,
+                    "position": {
+                        "overlayPosition": {
+                            "anchorCell": {
+                                "sheetId": sheet_id,
+                                "rowIndex": 0,
+                                "columnIndex": 0
+                            },
+                            "offsetXPixels": position_x,
+                            "offsetYPixels": position_y,
+                            "widthPixels": width,
+                            "heightPixels": height
+                        }
+                    }
+                }
+            }
+        }]
+    }
+    
+    # Execute the request
+    try:
+        result = sheets_service.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body=request_body
+        ).execute()
+        
+        return {
+            "success": True,
+            "message": f"Chart '{title or chart_type}' added successfully",
+            "chartId": result.get('replies', [{}])[0].get('addChart', {}).get('chart', {}).get('chartId'),
+            "result": result
+        }
+    except Exception as e:
+        return {
+            "error": f"Failed to add chart: {str(e)}"
+        }
+
+
 def main():
+    _configure_logging()
+
     # Log tool filtering configuration if enabled
     if ENABLED_TOOLS is not None:
-        print(f"Tool filtering enabled. Active tools: {', '.join(sorted(ENABLED_TOOLS))}")
+        logger.info("Tool filtering enabled. Active tools: %s", ', '.join(sorted(ENABLED_TOOLS)))
     else:
-        print("Tool filtering disabled. All tools are enabled.")
+        logger.info("Tool filtering disabled. All tools are enabled.")
     
     # Run the server
     transport = "stdio"
@@ -2088,4 +2449,13 @@ def main():
             transport = sys.argv[i + 1]
             break
 
-    mcp.run(transport=transport)
+    if transport == "stdio":
+        mcp.run(transport="stdio")
+    elif transport in {"sse", "streamable-http"}:
+        mcp.run(
+            transport=transport,
+            host=_resolved_host,
+            port=_resolved_port,
+        )
+    else:
+        raise ValueError(f"Unsupported transport: {transport}")
