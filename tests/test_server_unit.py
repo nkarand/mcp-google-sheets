@@ -1,11 +1,13 @@
 import ast
 import os
+import stat
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from mcp import Client
 
@@ -267,6 +269,122 @@ class StdioSafetyTests(unittest.TestCase):
                             server.main()
 
         run.assert_not_called()
+
+
+class OAuthCredentialSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reauthentication_prompt_does_not_write_to_stdout(self):
+        credentials = SimpleNamespace(to_json=lambda: '{"refresh_token": "secret"}')
+        flow = SimpleNamespace()
+
+        def run_local_server(
+            *,
+            port=0,
+            authorization_prompt_message="Please visit this URL: {url}",
+        ):
+            if authorization_prompt_message:
+                print(authorization_prompt_message.format(url="https://example.test/auth"))
+            return credentials
+
+        flow.run_local_server = Mock(side_effect=run_local_server)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            token_path = os.path.join(temporary_directory, "token.json")
+            with (
+                patch.object(server, "CREDENTIALS_CONFIG", None),
+                patch.object(server, "SERVICE_ACCOUNT_PATH", ""),
+                patch.object(server, "TOKEN_PATH", token_path),
+                patch.object(server, "CREDENTIALS_PATH", "client-secret.json"),
+                patch.object(
+                    server.InstalledAppFlow,
+                    "from_client_secrets_file",
+                    return_value=flow,
+                ),
+                patch.object(server, "_build_google_service", side_effect=[object(), object()]),
+                redirect_stdout(StringIO()) as stdout,
+            ):
+                async with server.spreadsheet_lifespan(server.mcp):
+                    pass
+
+        self.assertEqual(stdout.getvalue(), "")
+        flow.run_local_server.assert_called_once_with(
+            port=0,
+            authorization_prompt_message=None,
+        )
+
+    async def test_reauthentication_writes_private_token_file(self):
+        credentials = SimpleNamespace(to_json=lambda: '{"refresh_token": "secret"}')
+        flow = SimpleNamespace(run_local_server=Mock(return_value=credentials))
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            token_path = os.path.join(temporary_directory, "token.json")
+            previous_umask = os.umask(0o022)
+            try:
+                with (
+                    patch.object(server, "CREDENTIALS_CONFIG", None),
+                    patch.object(server, "SERVICE_ACCOUNT_PATH", ""),
+                    patch.object(server, "TOKEN_PATH", token_path),
+                    patch.object(server, "CREDENTIALS_PATH", "client-secret.json"),
+                    patch.object(
+                        server.InstalledAppFlow,
+                        "from_client_secrets_file",
+                        return_value=flow,
+                    ),
+                    patch.object(
+                        server,
+                        "_build_google_service",
+                        side_effect=[object(), object()],
+                    ),
+                ):
+                    async with server.spreadsheet_lifespan(server.mcp):
+                        pass
+            finally:
+                os.umask(previous_umask)
+
+            token_mode = stat.S_IMODE(os.stat(token_path).st_mode)
+            with open(token_path, "r", encoding="utf-8") as token_file:
+                token_contents = token_file.read()
+
+        self.assertEqual(token_mode, 0o600)
+        self.assertEqual(token_contents, credentials.to_json())
+
+    async def test_refresh_tightens_existing_token_file_permissions(self):
+        credentials = SimpleNamespace(
+            valid=False,
+            expired=True,
+            refresh_token="refresh-token",
+            refresh=Mock(),
+            to_json=lambda: '{"refresh_token": "refreshed-secret"}',
+        )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            token_path = os.path.join(temporary_directory, "token.json")
+            with open(token_path, "w", encoding="utf-8") as token_file:
+                token_file.write("{}")
+            os.chmod(token_path, 0o644)
+
+            with (
+                patch.object(server, "CREDENTIALS_CONFIG", None),
+                patch.object(server, "SERVICE_ACCOUNT_PATH", ""),
+                patch.object(server, "TOKEN_PATH", token_path),
+                patch.object(
+                    server.Credentials,
+                    "from_authorized_user_info",
+                    return_value=credentials,
+                ),
+                patch.object(server, "_build_google_service", side_effect=[object(), object()]),
+                patch.object(server.InstalledAppFlow, "from_client_secrets_file") as oauth_flow,
+            ):
+                async with server.spreadsheet_lifespan(server.mcp):
+                    pass
+
+            token_mode = stat.S_IMODE(os.stat(token_path).st_mode)
+            with open(token_path, "r", encoding="utf-8") as token_file:
+                token_contents = token_file.read()
+
+        credentials.refresh.assert_called_once()
+        oauth_flow.assert_not_called()
+        self.assertEqual(token_mode, 0o600)
+        self.assertEqual(token_contents, credentials.to_json())
 
 
 class MCPRegistrationTests(unittest.IsolatedAsyncioTestCase):
